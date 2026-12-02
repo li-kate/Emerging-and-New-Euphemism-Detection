@@ -1,0 +1,46 @@
+{
+  "_comment": "Default config. The script loads precompute_config.json if present, otherwise falls back to this file. out_dir MUST be a directory YOU can write to (parts/, method_scores, _done.json, signal_coverage.json land there). The source-matrix dirs only need READ access.",
+  "out_dir": "/home/hice1/kli605/scratch/Emerging-and-New-Euphemism-Detection/analysis/runs",
+
+  "freq_dir": "/storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/freq_drug_subreddits",
+  "freq_stem": "freq",
+
+  "cosine_dir": "/storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/cosine_similarity_matrices/matrices_dea_ud",
+
+  "_hit_note": "hit_shard_dirs holds ONLY hit-matrix shards (JSON with a 'cells' dict). The Zhu temporal-detection output is a different artifact and goes in zhu_shard_dir.",
+  "hit_shard_dirs": {
+    "bert": "/storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/hit_matrices/hits_drug_subreddits/shards",
+    "reddit": "/storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/hit_matrices/reddit_model_hits_drug_subreddits/shards"
+  },
+  "zhu_shard_dir": "/storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/hit_matrices/zhu_detect_drug_subreddits/shards",
+  "zhu_normalize": true,
+
+  "_sample_note": "SAMPLE run only: restrict every signal to the union of words in these files (UD positives + DEA terms + negative controls). Empty list = full vocabulary. Enable with 'SAMPLE=1 bash submit_precompute_array.sh' or '--sample'. A negative word that is also in UD is treated as a positive (UD wins); sample_negative_file names the negatives file for that rule.",
+  "sample_words_files": [
+    "/storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/urban_dictionary_euphemism_lists/drug_terms_before_2015.json",
+    "/storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/urban_dictionary_euphemism_lists/drug_terms_2015_and_after.json",
+    "/home/hice1/kli605/scratch/Emerging-and-New-Euphemism-Detection/drug_lists/dea_drug_terms.txt",
+    "/home/hice1/kli605/scratch/Emerging-and-New-Euphemism-Detection/drug_lists/negative.txt"
+  ],
+  "sample_negative_file": "/home/hice1/kli605/scratch/Emerging-and-New-Euphemism-Detection/drug_lists/negative.txt",
+
+  "primary_k": 10,
+  "_eligibility_note": "There is no min_count (per-cell count floor) or min_valid_periods (history-length) setting: precompute applies no count/history filter (a history rule is look-ahead bias against new words). Filter by max_count/mean_count/total_count live in the notebook instead.",
+  "min_size": 3,
+  "pen_mult": 3.0,
+  "n_perm": 199,
+  "alpha": 0.05,
+  "seed": 0,
+  "max_words": null,
+
+  "_flags_comment": "Per-method flag thresholds. Any subset is merged over the built-in defaults, so you can override one method without restating the rest. The raw score is always stored, so the notebook can also re-threshold afterwards.",
+  "flags": {
+    "ols": {"tstat": 1.96},
+    "glm": {"tstat": 1.96},
+    "cusum": {"stat": 4.0},
+    "bocpd": {"prob": 0.5},
+    "pelt_batch": {"p_value": 0.05, "min_shift": 0.0},
+    "pelt_stream": {"p_value": 0.05, "min_shift": 0.0},
+    "novelty": {"min_count": 10.0}
+  }
+}

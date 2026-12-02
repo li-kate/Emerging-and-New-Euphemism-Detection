@@ -1,0 +1,40 @@
+cosine_sim matrices: /storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/cosine_similarity_matrices/matrices_dea_ud
+hit matrices: /storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/hit_matrices
+- hit matrix bert-based-uncased: hits_drug_subreddits
+- hit matrix reddit model: reddit_model_hits_drug_subreddits
+- hit matrix zhu method: zhu_detect_drug_subreddits
+freq matrix: freq_drug_subreddits
+reddit data: reddit_zst
+analysis folder: /storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/analysis
+urban_dictionary_word_list: /storage/cedar/cedar0/cedarp-smussmann3-0/kmehta301/urban_dictionary_euphemism_lists
+- drug_terms_before_2015.json
+- drug_terms_2015_and_after.json
+- json sample: 
+[
+  {
+    "word": "Roadman",
+    "matched_drugs": [
+      "weed"
+    ],
+    "definitions": [
+      {
+        "definition": "typical teenage boys who drop out of school and instead do these things: Smokes weed wears tracksuit bottoms with bomber jacket rides around the area on bikes commit crimes (robbery in particular) shows aggressive and intimidating behavior lives on benefits acts tough/ hard *slang for tough* Chill in shady areas on in front of fast food restaurants *note if you want to be a roadman you must do most/all of the things above*",
+        "date": "December 5, 2015",
+        "upvotes": 2784,
+        "downvotes": 422
+      },
+      {
+        "definition": "A roadman is the definition of a boy(12 year old) - Adult (30 years old) that comes from the United Kingdom ( Mostly England ) who deals drugs , smokes weed and cigarettes with their gang. Roadmen also know the inÂ´s and outÂ´s of their town and will likely have a place to hang about with mates ( friends ) which will probably be a place in the public to act hard as fuck. The younger \"roadmen\" are kids who like to make it seem their life is rough as fuck but when they get home they cant decide which fucking bathroom to use because there is so many. Or which car daddy should drive to work in. ( Posh Twats ). They patrol the streets at night wearing cheap as fuck clothes ( Hoodies, Puffy jacket, Beanie, Adidas tracksuits, shitty white shoes and maybe a knife ).",
+        "date": "May 29, 2017",
+        "upvotes": 882,
+        "downvotes": 145
+      },
+      {
+        "definition": "Originates from British culture and can be commonly found in Major British cities. A Roadman is an evolved version of a Chav who are located in the United Kingdom preferably in the capital London. The typical roadman has its own language; they typicaly use words such as mandem, safe, innit, blud, fam, shank . They also have a dress code consiting of: -nike fanny pack -nike airmax -north face black jacket -have weed and a knife( shank )",
+        "date": "May 20, 2020",
+        "upvotes": 182,
+        "downvotes": 24
+      }
+    ]
+  },
+]

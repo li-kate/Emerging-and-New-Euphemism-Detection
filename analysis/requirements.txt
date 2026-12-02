@@ -1,0 +1,16 @@
+# Dependencies for the analysis step: precompute_methods.py + emerging_analysis.ipynb.
+# Install into the medieval_env conda environment:
+#   pip install -r analysis/requirements.txt
+
+numpy>=1.24.0
+pandas>=2.0.0
+scipy>=1.10.0
+statsmodels>=0.14.0
+ruptures>=1.1.7
+matplotlib>=3.7.0
+pyarrow>=12.0.0      # method_scores.parquet
+
+# notebook
+jupyter
+nbformat>=5.0.0
+ipykernel
