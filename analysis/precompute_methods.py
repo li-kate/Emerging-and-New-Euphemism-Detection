@@ -46,7 +46,9 @@ Example
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
+import hashlib
 import json
 import logging
 import math
@@ -66,9 +68,26 @@ logger = logging.getLogger("precompute_methods")
 # Flat/constant series make OLS and GLM divide by a zero variance, producing a
 # NaN statistic that the methods already guard against (they return score 0).
 # The underlying numpy/scipy RuntimeWarnings are expected and only spam the
-# log over millions of words, so silence just those.
-np.seterr(divide="ignore", invalid="ignore")
-warnings.filterwarnings("ignore", category=RuntimeWarning)
+# log over millions of words. We suppress them with a SCOPED context manager
+# (``_quiet_numeric`` below) around the method bodies, NOT globally: a global
+# seterr/filterwarnings would also hide warnings that signal real bugs (e.g. a
+# NaN noise estimate silently dropping a word).
+
+
+@contextlib.contextmanager
+def _quiet_numeric():
+    """Locally silence the expected divide/invalid warnings from flat series.
+
+    Scoped so that warnings outside the numeric kernels (which may indicate
+    genuine problems) are still raised/printed.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        old = np.seterr(divide="ignore", invalid="ignore")
+        try:
+            yield
+        finally:
+            np.seterr(**old)
 
 # ---------------------------------------------------------------------------
 # Optional heavy dependencies. Imported lazily so a missing one only disables
@@ -173,8 +192,8 @@ class Config:
     # touching the code. The raw score is always stored regardless of the flag,
     # so the notebook can re-threshold afterwards too.
     flags: dict = field(default_factory=lambda: {
-        "ols": {"tstat": 1.96},          # trend t-stat cutoff (one-sided, up)
-        "glm": {"tstat": 1.96},          # quasi-binomial trend t-stat cutoff
+        "ols": {"p_value": None},        # one-sided t p-value cut (None => alpha)
+        "glm": {"p_value": None},        # binomial trend one-sided t p-value cut
         "cusum": {"stat": 4.0},          # max CUSUM statistic cutoff
         "bocpd": {"prob": 0.5},          # P(change, run mean > pre mean) cutoff
         "pelt_batch": {"p_value": None,  # defaults to alpha when None
@@ -642,17 +661,77 @@ def load_zhu_signal(cfg: Config) -> Signal:
 # METHODS
 # ===========================================================================
 #
-# Every method takes a word's (x, n, counts_for_rate) and returns
-# (score, onset_index, flagged). ``x`` is the usable series oriented so that
+# Every method takes ``(x, n, rate_counts, cfg, rng, ctx)`` and returns
+# ``(score, onset_index, extra)``. ``x`` is the usable series oriented so that
 # higher = more emerging; ``onset_index`` indexes into the word's own usable
-# periods, or None.
+# periods (or the FULL period axis for novelty), or None.
+#
+# ``ctx`` carries, for every method:
+#   word         the target word (used to seed a per-word RNG)
+#   period_idx   int positions of the usable periods on the signal's OWN time
+#                axis (so regressions see real gaps, not a compressed 0..k-1)
+#   full_counts  per-period counts over ALL periods (novelty needs the zeros)
+#   full_periods all period labels
+#   valid_mask   boolean mask of usable periods
+#   signal       the Signal object
+#
+# A method RAISES when a hard dependency it needs is unavailable, so the unit
+# is never silently recorded as "done" with no rows. It returns None only to
+# mean "not applicable to this signal" (handled by the caller as a skip).
 
 
 def _robust_noise(series: np.ndarray) -> float:
+    """Robust 1-step noise scale (MAD of first differences).
+
+    Returns NaN when it cannot be estimated (series too short) and 0.0 for a
+    perfectly flat/step series where every usable diff is identical. Callers
+    must NOT use the raw result as a divisor; use ``_sigma`` which applies a
+    fallback chain and a positive floor.
+    """
     diffs = np.diff(series)
     if len(diffs) == 0:
         return np.nan
     return 1.4826 * np.median(np.abs(diffs - np.median(diffs))) / np.sqrt(2)
+
+
+def _sigma(x: np.ndarray) -> float:
+    """A strictly positive noise scale for standardizing a BATCH series ``x``.
+
+    Fallback chain: robust 1-step noise -> std -> series spread -> tiny floor,
+    accepting the first finite positive candidate. Fixes two failures:
+
+    * ``_robust_noise`` returns NaN for a length-1 series; ``max(nan, 1e-6)``
+      would propagate NaN (Python ``max`` returns its first arg when the
+      comparison is False), dropping the word.
+    * For sparse series the MAD of the diffs is exactly 0, so a tiny absolute
+      floor (1e-6) makes every deviation a huge z and PELT over-segment. We
+      floor relative to the series' own spread instead.
+
+    Used by PELT on the full series (a batch method, so using all of ``x`` is
+    legitimate). The ONLINE methods use ``_causal_scale`` instead, which never
+    sees the future.
+    """
+    scale = next((c for c in (_robust_noise(x), float(np.std(x)))
+                  if np.isfinite(c) and c > 0), None)
+    ref = np.asarray(x, dtype=float)
+    ref = ref[np.isfinite(ref)]
+    spread = float(ref.max() - ref.min()) if ref.size else 0.0
+    rel_floor = 1e-6 * spread if spread > 0 else 1e-6
+    if scale is None:
+        scale = spread if spread > 0 else 1e-6
+    return max(scale, rel_floor)
+
+
+def _word_rng(word: str, cfg: Config) -> np.random.Generator:
+    """Deterministic per-word RNG, independent of shard size and word order.
+
+    Seeding once per shard made the permutation p-values depend on how the
+    vocabulary was sharded (``word_shard_size``) and on column order. Deriving
+    the seed from the word plus ``cfg.seed`` makes a word's p-value reproducible
+    no matter which shard scores it.
+    """
+    digest = hashlib.blake2b(word.encode("utf-8"), digest_size=8).digest()
+    return np.random.default_rng((int.from_bytes(digest, "big") ^ (cfg.seed & 0xFFFFFFFF)))
 
 
 def _max_upward_stat(x: np.ndarray, min_size: int) -> np.ndarray:
@@ -669,84 +748,218 @@ def _max_upward_stat(x: np.ndarray, min_size: int) -> np.ndarray:
     return stat.max(axis=1)
 
 
-def method_ols(x, n, rate_counts, cfg, rng):
+# Fixed causal baseline length for the online methods. The pre-change
+# statistics (mean, scale) are estimated from ONLY the first ``BASELINE_WINDOW``
+# usable periods, never the whole series, so the methods are truly online: the
+# statistic at time i depends only on observations up to i.
+BASELINE_WINDOW = 4
+# BOCPD scores the probability of a change in the last BOCPD_RECENT periods whose
+# run mean is at least BOCPD_DELTA baseline-sd above the baseline. These make the
+# score a recent-material-change probability instead of ~0.5 under noise.
+BOCPD_RECENT = 4
+BOCPD_DELTA = 1.0
+# Cap for the OLS/GLM t-stat when the fit is perfect (stderr == 0). A huge
+# sentinel (e.g. 1e9) would tie across every perfect-fit word and dominate the
+# score histograms; a finite cap keeps the value above any realistic short-
+# series t-stat while staying plottable. Flagging/ranking use the p-value.
+T_STAT_CAP = 50.0
+
+
+def method_ols(x, n, rate_counts, cfg, rng, ctx):
     if stats is None:
-        return None
-    t = np.arange(len(x), dtype=float)
-    lr = stats.linregress(t, x)
-    score = lr.slope / lr.stderr if lr.stderr and lr.stderr > 0 else 0.0
-    onset = int(np.argmax(np.diff(x))) + 1 if len(x) > 1 else None
-    return float(score), onset, {}
-
-
-def method_glm(x, n, rate_counts, cfg, rng):
-    if sm is None:
-        return None
-    hits, denom = rate_counts
-    if hits is None or denom is None or np.nansum(hits) == 0:
+        raise RuntimeError("scipy is required for the 'ols' method but is not installed")
+    if len(x) < 3:
         return 0.0, None, {}
-    t = np.arange(len(hits), dtype=float)
+    # Use the ACTUAL period indices as the time axis so dropped (zero-count)
+    # periods leave real gaps instead of being compressed to 0..k-1.
+    t = np.asarray(ctx["period_idx"], dtype=float)
+    with _quiet_numeric():
+        lr = stats.linregress(t, x)
+    # Student-t significance on n-2 df is already baked into lr.pvalue; store it
+    # so short series are judged with the right (finite-sample) null, not a
+    # 1.96 normal cutoff. One-sided up: significant only when the slope is > 0.
+    slope = float(lr.slope)
+    pval = float(lr.pvalue) / 2.0 if slope > 0 else 1.0 - float(lr.pvalue) / 2.0
+    if lr.stderr and lr.stderr > 0:
+        score = slope / lr.stderr
+    else:
+        # A perfect fit (stderr == 0) is maximally significant; keep the sign
+        # of the slope so direction-aware flagging still works (score 0 would
+        # wrongly read as "no trend"). Cap at T_STAT_CAP (finite, plottable) so
+        # perfect-fit words do not all tie at a huge sentinel and swamp the
+        # histogram. The p-value (near 0 here) drives flagging and tie-breaks.
+        score = math.copysign(T_STAT_CAP, slope) if slope != 0 else 0.0
+    # No onset: a straight line crosses its own mean at the MIDDLE of the time
+    # axis, so any "onset" from the fit is ~constant and useless for lead/lag
+    # against UD dates. OLS is a ranking/flagging method only; onset is left
+    # empty and the notebook judges it by score ranking, not by onset timing.
+    return float(score), None, {"p_value": pval}
+
+
+def method_glm(x, n, rate_counts, cfg, rng, ctx):
+    if sm is None:
+        raise RuntimeError("statsmodels is required for the 'glm' method but is not installed")
+    hits, denom = rate_counts
+    # GLM is a binomial trend test on hits/denom; it is only meaningful for rate
+    # signals that carry real counts. For frequency/logrank/cosine/zhu there is
+    # no denominator, so skip the unit entirely (None) rather than writing fake
+    # zero rows, exactly as novelty is skipped for non-count signals.
+    if hits is None or denom is None:
+        return None
+    if np.nansum(hits) == 0:
+        return 0.0, None, {}
+    t = np.asarray(ctx["period_idx"], dtype=float)
     try:
-        model = sm.GLM(
-            np.column_stack([hits, np.clip(denom - hits, 0, None)]),
-            sm.add_constant(t),
-            family=sm.families.Binomial(),
-        ).fit(scale="X2")
-        score = float(model.params[1] / model.bse[1]) if model.bse[1] > 0 else 0.0
+        with _quiet_numeric():
+            model = sm.GLM(
+                np.column_stack([hits, np.clip(denom - hits, 0, None)]),
+                sm.add_constant(t),
+                family=sm.families.Binomial(),
+            ).fit(scale="X2", use_t=True)  # use_t: t-null on short series
+        slope = float(model.params[1])
+        if model.bse[1] and model.bse[1] > 0:
+            # Cap the t-stat so a near-separated fit (tiny bse) does not emit a
+            # giant score that swamps the histogram; p-value still drives flags.
+            score = max(-T_STAT_CAP, min(T_STAT_CAP, slope / float(model.bse[1])))
+        else:
+            score = 0.0
+        # pvalues[1] is the two-sided t p-value (use_t=True); halve for one-sided
+        # up, flip for a downward slope so only rises are significant.
+        two_sided = float(model.pvalues[1])
+        pval = two_sided / 2.0 if slope > 0 else 1.0 - two_sided / 2.0
     except Exception:
         return 0.0, None, {}
-    onset = int(np.argmax(np.diff(x))) + 1 if len(x) > 1 else None
-    return score, onset, {}
+    # No onset for the same reason as OLS: a monotone linear predictor gives a
+    # midpoint-ish crossing, uninformative for lead/lag. GLM is ranking-only.
+    return float(score), None, {"p_value": pval}
 
 
-def method_cusum(x, n, rate_counts, cfg, rng, drift=0.5):
-    k_ref = max(2, len(x) // 3)
+def _causal_scale(baseline_x, rate_counts, k_ref):
+    """A strictly positive standardization scale that uses NO future data.
+
+    This is the online-method counterpart of ``_sigma``. Crucially it never
+    borrows the full series' spread (the old ``scale_hint=x``), because on an
+    emerging word that spread comes from the very rise we are trying to detect
+    -- feeding it back in is look-ahead and dirties the streaming-vs-batch
+    comparison. Scale sources, in order:
+
+    * RATE signals: a binomial sd from the BASELINE counts only,
+      sqrt(p(1-p)/n_bar) with a Jeffreys pseudocount, where p is the baseline
+      hit rate. This is the natural noise scale of a proportion and is well
+      defined even when the baseline rate is exactly 0.
+    * Otherwise: the baseline's own robust/plain spread (``_sigma`` on the
+      baseline alone). When the baseline is perfectly flat this falls back to a
+      small prior constant, NOT the future.
+    """
+    hits, denom = rate_counts if rate_counts is not None else (None, None)
+    if hits is not None and denom is not None:
+        hb = np.asarray(hits, dtype=float)[:k_ref]
+        db = np.asarray(denom, dtype=float)[:k_ref]
+        n_bar = float(np.nanmean(db)) if db.size else 0.0
+        # Jeffreys-smoothed baseline rate so p is never exactly 0 or 1.
+        p = (np.nansum(hb) + 0.5) / (np.nansum(db) + 1.0) if db.size else 0.5
+        if n_bar > 0:
+            return math.sqrt(max(p * (1.0 - p) / n_bar, 1e-12))
+    # Non-rate (or no usable baseline counts): baseline-only spread.
+    return _sigma(np.asarray(baseline_x, dtype=float))
+
+
+def method_cusum(x, n, rate_counts, cfg, rng, ctx, drift=0.5):
+    # Truly online: the baseline mean and scale come ONLY from the first
+    # BASELINE_WINDOW usable periods (a fixed window), never from the full
+    # series. So the statistic at i uses no future data.
+    if len(x) < 2:
+        return 0.0, None, {}
+    k_ref = min(BASELINE_WINDOW, max(2, len(x) - 1))
     baseline = x[:k_ref]
-    sd = baseline.std() or x.std() or 1.0
-    z = (x - baseline.mean()) / sd
+    # Causal scale only: a binomial sd from baseline counts for rates, else the
+    # baseline's own spread. Never the full-series spread (that would leak the
+    # future rise into the scale -- see _causal_scale).
+    sd = _causal_scale(baseline, rate_counts, k_ref)
+    mu0 = float(baseline.mean())
+    z = (x - mu0) / sd
     S = best = 0.0
+    # Track the last index at which S was 0 before the running peak. The
+    # excursion that produced the peak BEGINS at the NEXT step, so the onset is
+    # last_zero + 1 (argmax of S is the later peak). Update on EVERY return to
+    # 0, including a fall from a positive value.
+    last_zero = k_ref - 1
     onset = None
     for i in range(k_ref, len(x)):
         S = max(0.0, S + z[i] - drift)
-        if S > best:
-            best, onset = S, i
+        if S == 0.0:
+            last_zero = i
+        elif S > best:
+            best, onset = S, min(last_zero + 1, len(x) - 1)
     return float(best), onset, {}
 
 
-def method_bocpd(x, n, rate_counts, cfg, rng, hazard=1 / 20):
+def method_bocpd(x, n, rate_counts, cfg, rng, ctx, hazard=1 / 20):
     if stats is None:
-        return None
-    # Gaussian BOCPD on the standardized series; score = P(a change occurred
-    # with the current run's mean above the pre-change mean).
-    sd = _robust_noise(x) or x.std() or 1.0
-    z = (x - x.mean()) / sd
+        raise RuntimeError("scipy is required for the 'bocpd' method but is not installed")
+    # Gaussian BOCPD on a CAUSALLY standardized series: the centering mean and
+    # scale come from the fixed baseline window only, so no future data leaks
+    # into the z-scores. score = P(a change occurred with the current run's mean
+    # above the pre-change mean).
+    if len(x) < 2:
+        return 0.0, None, {}
+    k_ref = min(BASELINE_WINDOW, max(2, len(x) - 1))
+    baseline = x[:k_ref]
+    sd = _causal_scale(baseline, rate_counts, k_ref)  # causal, no future leak
+    mu0 = float(baseline.mean())
+    z = (x - mu0) / sd
     T = len(z)
     R = np.array([1.0])
     mu = np.array([0.0])
     ss = np.array([0.0])
     counts = np.array([0.0])
     run_means = []
-    for i in range(T):
-        var = 1.0
-        pred = np.exp(-0.5 * (z[i] - mu) ** 2 / var) / np.sqrt(2 * np.pi * var)
-        cp = float((R * pred * hazard).sum())
-        grow = R * pred * (1 - hazard)
-        R = np.concatenate([[cp], grow])
-        R /= R.sum()
-        counts = np.concatenate([[0.0], counts + 1])
-        ss = np.concatenate([[0.0], ss + z[i]])
-        mu = np.where(counts > 0, ss / np.maximum(counts, 1), 0.0)
-        run_means.append(mu)
-    score = 0.0
+    with _quiet_numeric():
+        for i in range(T):
+            var = 1.0
+            # log-domain predictive to avoid underflow: a smooth-ramp baseline
+            # can make sigma tiny and |z| huge, so exp(-z^2/2) underflows to 0
+            # for every hypothesis and R.sum() becomes 0 -> 0/0 NaN. Subtracting
+            # the max before exp keeps the weights finite and correctly scaled.
+            log_pred = -0.5 * (z[i] - mu) ** 2 / var - 0.5 * np.log(2 * np.pi * var)
+            log_pred -= log_pred.max()
+            pred = np.exp(log_pred)
+            cp = float((R * pred * hazard).sum())
+            grow = R * pred * (1 - hazard)
+            R = np.concatenate([[cp], grow])
+            total = R.sum()
+            # If every weight still underflowed, keep the prior run-length
+            # distribution (pad with a 0 for the new changepoint hypothesis)
+            # rather than dividing by zero.
+            if not np.isfinite(total) or total <= 0:
+                R = np.concatenate([[0.0], R[1:]])
+                R[0] = 1.0 if R.sum() == 0 else R[0]
+                R = R / R.sum()
+            else:
+                R = R / total
+            counts = np.concatenate([[0.0], counts + 1])
+            ss = np.concatenate([[0.0], ss + z[i]])
+            mu = np.where(counts > 0, ss / np.maximum(counts, 1), 0.0)
+            run_means.append(mu)
+    # Score the probability of a RECENT and MATERIAL change, not the old
+    # sum over ALL run lengths of (run mean > 0). Under pure noise most of R's
+    # mass sits on long runs whose mean ~ the overall mean, whose sign vs the
+    # baseline is a coin flip, so the old score hovered near 0.5 and flagged
+    # about half of all words with the 0.5 cutoff -- it was not a change prob.
+    #
+    # Instead: mass on SHORT runs (a changepoint within the last BOCPD_RECENT
+    # periods) whose current run mean sits at least BOCPD_DELTA sd above the
+    # baseline (z is baseline-centred, so "above baseline" is run mean > delta).
+    rm = run_means[-1]
+    m = min(BOCPD_RECENT, T - 1)
+    recent = range(1, m + 1)
+    score = float(sum(R[r] for r in recent if r < len(rm) and rm[r] > BOCPD_DELTA))
+    # Onset = start of the most probable qualifying recent run.
+    qualifying = [r for r in recent if r < len(rm) and rm[r] > BOCPD_DELTA]
     onset = None
-    best = -np.inf
-    for r in range(1, T):
-        cur = run_means[-1][r] if r < len(run_means[-1]) else 0.0
-        pre = z[: T - r].mean() if T - r > 0 else 0.0
-        contrib = R[r] * (cur > pre)
-        score += contrib
-        if contrib > best:
-            best, onset = contrib, T - r
+    if qualifying:
+        best_r = max(qualifying, key=lambda r: R[r])
+        onset = T - best_r
     return float(score), onset, {}
 
 
@@ -756,11 +969,19 @@ def _pelt_segment(z, min_size, penalty):
 
 
 def _pelt_core(x, cfg, rng):
-    """Shared PELT scoring: returns (shift, onset_index, p_value)."""
+    """Shared PELT scoring: returns (shift, onset_index, p_value, observed).
+
+    ``observed`` is the max upward CUSUM statistic actually tested by the
+    permutation null. It is returned (and stored) so the notebook can rank by a
+    scale-comparable statistic and apply FDR, instead of ranking by ``shift``
+    (which is signal-unit dependent) at the permutation p-value floor
+    (1/(n_perm+1)), where many words tie.
+    """
     n = len(x)
-    sigma = max(_robust_noise(x), 1e-6)
-    z = (x - x.mean()) / sigma
-    cps = _pelt_segment(z, cfg.min_size, cfg.pen_mult * np.log(n))
+    sigma = _sigma(x)  # positive, NaN-safe; no more max(nan, 1e-6)
+    with _quiet_numeric():
+        z = (x - x.mean()) / sigma
+        cps = _pelt_segment(z, cfg.min_size, cfg.pen_mult * np.log(n))
     bounds = [0, *cps, n]
     means = [float(x[a:b].mean()) for a, b in zip(bounds[:-1], bounds[1:])]
     jumps = np.diff(means) if len(means) > 1 else np.array([])
@@ -770,38 +991,67 @@ def _pelt_core(x, cfg, rng):
         j = int(np.argmax(jumps))
         onset = cps[j]
         shift = float(jumps[j])
-    observed = _max_upward_stat(z, cfg.min_size)[0]
+    observed = float(_max_upward_stat(z, cfg.min_size)[0])
     perms = rng.permuted(np.tile(z, (cfg.n_perm, 1)), axis=1)
     null = _max_upward_stat(perms, cfg.min_size)
     p_value = float((1 + np.sum(null >= observed)) / (cfg.n_perm + 1))
-    return shift, onset, p_value
+    return shift, onset, p_value, observed
 
 
-def method_pelt_batch(x, n, rate_counts, cfg, rng):
+def method_pelt_batch(x, n, rate_counts, cfg, rng, ctx):
     if rpt is None:
-        return None
-    shift, onset, p_value = _pelt_core(x, cfg, rng)
-    return shift, onset, {"p_value": p_value}
+        raise RuntimeError("ruptures is required for the 'pelt_batch' method but is not installed")
+    if len(x) < 2 * cfg.min_size:
+        return 0.0, None, {"p_value": 1.0, "observed_stat": 0.0}
+    shift, onset, p_value, observed = _pelt_core(x, cfg, _word_rng(ctx["word"], cfg))
+    return shift, onset, {"p_value": p_value, "observed_stat": observed}
 
 
-def method_pelt_stream(x, n, rate_counts, cfg, rng):
-    """Streaming PELT: refit after each appended observation (mirrors
-    cpd_cosine_stream). The reported onset/shift are from the final refit; the
-    flag fires if the word was ever flagged while streaming."""
+def method_pelt_stream(x, n, rate_counts, cfg, rng, ctx):
+    """Streaming PELT: refit as each observation is appended (mirrors
+    cpd_cosine_stream), reporting the BEST evidence seen while streaming.
+
+    It stores two prefixes with different jobs:
+
+    * ``p_value`` = the SMALLEST p-value over all prefixes, and
+      ``detect_prefix`` = the prefix at which that minimum occurred. The min-p
+      is threshold-INDEPENDENT, which is what makes ``--reflag`` exact: the flag
+      is recomputed from the stored min-p alone (min-p < cutoff), and any
+      cutoff can be reapplied. ``detect_prefix`` is the prefix of that minimum,
+      NOT a first-crossing latency.
+    * ``first_sig_prefix`` = the FIRST prefix at which p < cfg.alpha (0 if it
+      never crossed). THIS is detection latency -- how early the change became
+      significant at the run's alpha. It is computed at the run's alpha and is
+      not re-thresholdable, so it is stored only for latency analysis, never
+      used for flagging.
+
+    Honest multiplicity: testing every prefix is MANY looks, so pelt_stream
+    dips below alpha more often than the single-look pelt_batch. Its flag RATE
+    is therefore NOT directly comparable to batch; compare by ranking on
+    ``observed_stat`` (stored), or apply a multiplicity correction.
+
+    ``onset`` / ``shift`` are taken from the best-evidence (min-p) prefix.
+    """
     if rpt is None:
-        return None
-    # Report the final refit's shift / onset / p-value. The flag is then
-    # decided from these stored fields by compute_flag, the same as pelt_batch,
-    # so --reflag and the notebook stay consistent with scoring.
-    final = (0.0, None, 1.0)
+        raise RuntimeError("ruptures is required for the 'pelt_stream' method but is not installed")
+    if len(x) < 2 * cfg.min_size:
+        return 0.0, None, {"p_value": 1.0, "observed_stat": 0.0,
+                           "detect_prefix": 0, "first_sig_prefix": 0}
+    word_rng = _word_rng(ctx["word"], cfg)
+    best = None  # (p_value, shift, onset, observed, prefix)
+    first_sig = 0  # first prefix with p < alpha (latency); 0 = never
     for end in range(2 * cfg.min_size, len(x) + 1):
-        shift, onset, p_value = _pelt_core(x[:end], cfg, rng)
-        final = (shift, onset, p_value)
-    shift, onset, p_value = final
-    return shift, onset, {"p_value": p_value}
+        shift, onset, p_value, observed = _pelt_core(x[:end], cfg, word_rng)
+        if best is None or p_value < best[0]:
+            best = (p_value, shift, onset, observed, end)
+        if first_sig == 0 and p_value < cfg.alpha:
+            first_sig = end
+    p_value, shift, onset, observed, prefix = best
+    return shift, onset, {"p_value": p_value, "observed_stat": observed,
+                          "detect_prefix": prefix, "first_sig_prefix": first_sig}
 
 
-def method_novelty(x, n, rate_counts, cfg, rng, ctx):
+def method_novelty(x, n, rate_counts, cfg, rng, ctx):  # noqa: ARG001  (uniform signature)
     """Flag a NEW euphemism: a word absent early that appears (high) later.
 
     Change-point methods miss a word that is born rather than drifting: it has
@@ -853,6 +1103,22 @@ def _novelty_applies(signal_name: str) -> bool:
     return signal_name == "frequency" or signal_name.startswith("hit_")
 
 
+# GLM is a binomial trend test on hits/denominator, so it only applies to the
+# hit-RATE signals (the only ones that carry both). Gating it here (and in
+# enumeration) means no array task is spent producing an empty GLM part for
+# frequency/logrank/cosine/zhu, the same way novelty is gated.
+def _glm_applies(signal_name: str) -> bool:
+    return signal_name.startswith("hit_rate_")
+
+
+def _method_applies(method: str, signal_name: str) -> bool:
+    if method == "novelty":
+        return _novelty_applies(signal_name)
+    if method == "glm":
+        return _glm_applies(signal_name)
+    return True
+
+
 # ===========================================================================
 # FLAG DECISION (shared by scoring and --reflag)
 # ===========================================================================
@@ -872,7 +1138,14 @@ def compute_flag(method: str, row: dict, cfg: Config) -> bool:
     """
     score = float(row["score"])
     if method in ("ols", "glm"):
-        return bool(score > cfg.flag(method, "tstat", 1.96))
+        # Flag on the stored one-sided t-based p-value, NOT a fixed 1.96 z-cut:
+        # with 4-10 points the normal cutoff is wildly anti-conservative. score
+        # (the t-stat) must still be positive so only upward trends flag.
+        p = row.get("p_value")
+        p_cut = cfg.flag(method, "p_value", cfg.alpha)
+        if p is None or (isinstance(p, float) and math.isnan(p)):
+            return False
+        return bool(float(p) < p_cut and score > 0)
     if method == "cusum":
         return bool(score > cfg.flag("cusum", "stat", 4.0))
     if method == "bocpd":
@@ -923,6 +1196,23 @@ def score_signal_method(signal: Signal, method_name: str, cfg: Config,
     func = ALL_METHODS[method_name]
     rng = np.random.default_rng(cfg.seed)
 
+    # Fail the WHOLE unit up front if the method's hard dependency is missing,
+    # BEFORE the per-word loop. The loop's broad `except` would otherwise
+    # swallow the per-word RuntimeError, count it as a word failure, and let the
+    # unit finish empty, which resume would record as "done" forever (the bug
+    # this guard prevents). This raises past the loop so the unit errors loudly.
+    _DEP = {
+        "ols": (stats, "scipy"), "bocpd": (stats, "scipy"),
+        "glm": (sm, "statsmodels"),
+        "pelt_batch": (rpt, "ruptures"), "pelt_stream": (rpt, "ruptures"),
+    }
+    if method_name in _DEP:
+        mod, dep_name = _DEP[method_name]
+        if mod is None:
+            raise RuntimeError(
+                f"{dep_name} is required for the '{method_name}' method but is "
+                f"not installed; refusing to record an empty unit.")
+
     # Hit-rate signals need raw hits + denominator for the GLM.
     hits_matrix = None
     if signal.is_rate:
@@ -937,6 +1227,7 @@ def score_signal_method(signal: Signal, method_name: str, cfg: Config,
 
     rows = []
     is_novelty = method_name == "novelty"
+    n_word_failures = 0
 
     for j in word_iter:
         column = signal.values[:, j]
@@ -959,9 +1250,15 @@ def score_signal_method(signal: Signal, method_name: str, cfg: Config,
         if signal.is_rate and hits_matrix is not None:
             rate_counts = (hits_matrix[valid, j], n_valid)
 
-        # Novelty needs the FULL count history including leading zeros, which
-        # the masked `x` has dropped. Pass the whole-period counts + labels.
+        # ctx is passed to EVERY method (uniform signature). It carries the
+        # word (for a per-word RNG), the ACTUAL period indices of the usable
+        # periods (so regressions see real gaps, not a compressed 0..k-1 axis),
+        # and the full count history novelty needs (including leading zeros the
+        # masked `x` dropped).
+        valid_idx = np.flatnonzero(valid)
         ctx = {
+            "word": signal.words[j],
+            "period_idx": valid_idx.astype(float),
             "full_counts": signal.counts[:, j],
             "full_periods": signal.periods,
             "valid_mask": valid,
@@ -969,16 +1266,20 @@ def score_signal_method(signal: Signal, method_name: str, cfg: Config,
         }
 
         try:
-            if is_novelty:
-                result = func(x, n_valid, rate_counts, cfg, rng, ctx)
-            else:
-                result = func(x, n_valid, rate_counts, cfg, rng)
+            result = func(x, n_valid, rate_counts, cfg, rng, ctx)
         except Exception as exc:  # keep one bad word from killing the run
-            logger.debug("word %s failed in %s/%s: %s",
-                         signal.words[j], signal.name, method_name, exc)
+            n_word_failures += 1
+            if n_word_failures <= 5:
+                logger.debug("word %s failed in %s/%s: %s",
+                             signal.words[j], signal.name, method_name, exc)
             continue
-        if result is None:  # method unavailable (missing dependency)
-            return pd.DataFrame()
+        if result is None:
+            # "Not applicable to this signal" (e.g. GLM on a non-rate signal).
+            # It is uniform across the shard, so skip this word and let the
+            # unit finish empty, exactly like novelty on a non-count signal.
+            # A MISSING DEPENDENCY does NOT come here: those methods raise, so
+            # the unit fails loudly instead of being recorded as done empty.
+            continue
         score, onset_idx, extra = result
         # Novelty indexes the FULL period array (it sees leading zeros); every
         # other method indexes its valid-only series.
@@ -997,6 +1298,15 @@ def score_signal_method(signal: Signal, method_name: str, cfg: Config,
             "score": float(score),
             "onset": onset,
             "p_value": float(extra["p_value"]) if "p_value" in extra else np.nan,
+            # Scale-comparable PELT statistic for ranking / FDR in the notebook
+            # (ranking by raw `shift` at the p-value floor ties many words).
+            "observed_stat": float(extra["observed_stat"]) if "observed_stat" in extra else np.nan,
+            # Streaming PELT: prefix of the MINIMUM p-value (not a latency),
+            # used for the min-p that --reflag re-thresholds.
+            "detect_prefix": int(extra["detect_prefix"]) if "detect_prefix" in extra else 0,
+            # Streaming PELT detection LATENCY: first prefix with p < alpha at
+            # the run's alpha (0 = never crossed). For latency analysis only.
+            "first_sig_prefix": int(extra["first_sig_prefix"]) if "first_sig_prefix" in extra else 0,
             "novelty_arrival": float(extra["novelty_arrival"]) if "novelty_arrival" in extra else np.nan,
             "max_count": float(np.nanmax(usable_counts)) if usable_counts.size else 0.0,
             "mean_count": float(np.nanmean(usable_counts)) if usable_counts.size else 0.0,
@@ -1004,6 +1314,9 @@ def score_signal_method(signal: Signal, method_name: str, cfg: Config,
         }
         row["flagged"] = compute_flag(method_name, row, cfg)
         rows.append(row)
+    if n_word_failures:
+        logger.warning("%s/%s: %d word(s) failed and were skipped (first few at "
+                       "DEBUG).", signal.name, method_name, n_word_failures)
     return pd.DataFrame(rows)
 
 
@@ -1146,9 +1459,9 @@ def run_pass(writer: Writer, cfg: Config, granularity: str, signals: list[Signal
             writer.record_coverage(granularity, signal.name,
                                    signal.periods[0], signal.periods[-1])
         for method in ALL_METHODS:
-            # Novelty only applies to count signals (frequency + hit). Zhu and
-            # cosine have no "absent" state (NaN just means too few points).
-            if method == "novelty" and not _novelty_applies(signal.name):
+            # Novelty only applies to count signals (frequency + hit); GLM only
+            # to hit-rate signals. Skipping keeps empty units out of the table.
+            if not _method_applies(method, signal.name):
                 continue
             if writer.is_done(granularity, signal.name, method):
                 logger.info("skip (done): %s/%s/%s", granularity, signal.name, method)
@@ -1214,6 +1527,69 @@ def build_signals(cfg: Config, granularity: str) -> list[Signal]:
         signals = [subset_signal_to_words(s, keep) for s in signals]
         signals = [s for s in signals if s.values.shape[1] > 0]
     return signals
+
+
+def _hit_key_for_signal(cfg: Config, signal_name: str):
+    """(model_key, which) for a hit signal name, or None if it isn't one.
+
+    which is "logrank" or "rate". Matches the names load_hit_signals emits:
+    ``hit_logrank_<key>`` and ``hit_rate_<key>_k<primary_k>``.
+    """
+    for key in cfg.hit_shard_dirs:
+        if signal_name == f"hit_logrank_{key}":
+            return key, "logrank"
+        if signal_name == f"hit_rate_{key}_k{cfg.primary_k}":
+            return key, "rate"
+    return None
+
+
+def build_one_signal(cfg: Config, granularity: str, signal_name: str) -> Signal | None:
+    """Build ONLY ``signal_name`` for ``granularity``, skipping every other.
+
+    An array task scores one (granularity, signal, method, shard); building the
+    whole signal list for it reloads the ~5M-word frequency .npy and re-parses
+    every hit shard in EACH task. This loads just the one signal the task needs.
+    Falls back to None if the name is unknown for this granularity. The
+    sample-word restriction is applied identically to build_signals.
+    """
+    sig = None
+    if granularity == "month":
+        # Month = hit signals only.
+        hk = _hit_key_for_signal(cfg, signal_name)
+        if hk is not None:
+            key, which = hk
+            shard_dir = cfg.hit_shard_dirs.get(key)
+            if shard_dir and os.path.isdir(shard_dir):
+                logrank_sig, rate_sig = load_hit_signals(cfg, key, shard_dir, "month")
+                sig = logrank_sig if which == "logrank" else rate_sig
+    else:  # half_year
+        if signal_name == "frequency":
+            if cfg.freq_dir:
+                sig = load_frequency(cfg)
+        elif signal_name == "cosine_bert":
+            if cfg.cosine_dir and os.path.isdir(cfg.cosine_dir) and cfg.freq_dir:
+                # cosine follows the frequency vocabulary; load just the words.
+                sig = load_cosine(cfg, _freq_vocab(cfg))
+        elif signal_name in ("zhu_share", "zhu_score"):
+            if cfg.zhu_shard_dir and os.path.isdir(cfg.zhu_shard_dir):
+                sig = load_zhu_signal(cfg)
+        else:
+            hk = _hit_key_for_signal(cfg, signal_name)
+            if hk is not None:
+                key, which = hk
+                shard_dir = cfg.hit_shard_dirs.get(key)
+                if shard_dir and os.path.isdir(shard_dir):
+                    logrank_sig, rate_sig = load_hit_signals(cfg, key, shard_dir, "half_year")
+                    sig = logrank_sig if which == "logrank" else rate_sig
+
+    if sig is None:
+        return None
+    if cfg.sample_words_files:
+        keep = load_sample_words(cfg.sample_words_files, cfg.sample_negative_file)
+        sig = subset_signal_to_words(sig, keep)
+        if sig.values.shape[1] == 0:
+            return None
+    return sig
 
 
 # ===========================================================================
@@ -1327,7 +1703,7 @@ def enumerate_units(cfg: Config, granularities=("half_year", "month")):
                 continue
             shard_count = max(1, -(-n_words // cfg.word_shard_size))  # ceil
             for method in ALL_METHODS:
-                if method == "novelty" and not _novelty_applies(signal_name):
+                if not _method_applies(method, signal_name):
                     continue
                 for s in range(shard_count):
                     units.append({
@@ -1370,33 +1746,39 @@ def run_one_unit(cfg: Config, unit: dict) -> str:
         logger.info("skip (part exists): %s", unit["id"])
         return part_path
 
-    # Load just this unit's signal.
-    target = None
-    for signal in build_signals(cfg, unit["granularity"]):
-        if signal.name == unit["signal"]:
-            target = signal
-            break
+    # Load ONLY this unit's signal (not every signal for the granularity): a
+    # task that rebuilt the whole list would reload the ~5M-word frequency .npy
+    # and re-parse every hit shard even though it scores one signal.
+    target = build_one_signal(cfg, unit["granularity"], unit["signal"])
     if target is None:
         raise ValueError(f"Signal {unit['signal']!r} not found for {unit['granularity']}.")
 
     df = score_signal_method(target, unit["method"], cfg,
                              shard_index=unit["shard_index"],
                              shard_count=unit["shard_count"])
+    # Write ATOMICALLY: a task killed mid-write must never leave a truncated
+    # part that os.path.exists() would then treat as "done" on resume. Write a
+    # temp file, fsync-less os.replace (atomic on POSIX), so the part appears
+    # only once it is complete.
+    tmp_path = part_path + ".tmp"
     if not df.empty:
         df = df.copy()
         df.insert(0, "granularity", unit["granularity"])
         if use_parquet:
-            df.to_parquet(part_path, index=False)
+            df.to_parquet(tmp_path, index=False)
         else:
-            df.to_csv(part_path, index=False)
+            df.to_csv(tmp_path, index=False)
     else:
-        # Write an empty marker so the unit is treated as done on resume.
-        open(part_path, "w").close()
+        # Empty marker so the unit is treated as done on resume (0-byte file).
+        open(tmp_path, "w").close()
+    os.replace(tmp_path, part_path)
     # Record this signal's coverage span (shard 0 only, to avoid duplicates).
     if unit["shard_index"] == 0 and target.periods:
-        with open(cov_path, "w", encoding="utf-8") as f:
+        cov_tmp = cov_path + ".tmp"
+        with open(cov_tmp, "w", encoding="utf-8") as f:
             json.dump({"granularity": unit["granularity"], "signal": target.name,
                        "first": target.periods[0], "last": target.periods[-1]}, f)
+        os.replace(cov_tmp, cov_path)
     logger.info("wrote %s (%d rows)", unit["id"], len(df))
     return part_path
 
@@ -1436,6 +1818,41 @@ def merge_parts(cfg: Config):
     if not frames:
         raise SystemExit(f"No readable non-empty part files in {parts_dir}.")
     merged = pd.concat(frames, ignore_index=True)
+
+    # Completeness check: compare the part files on disk against the full unit
+    # enumeration, so a partial run cannot quietly pass for a full table. A unit
+    # is "present" if its part exists (0-byte markers count: the unit ran and
+    # legitimately produced no rows). Missing and empty units are reported.
+    expected = enumerate_units(cfg)
+    present_ids, empty_ids = set(), set()
+    for name in os.listdir(parts_dir):
+        if name.endswith(ext):
+            uid = name[: -(len(ext) + 1)]  # strip ".<ext>"
+            present_ids.add(uid)
+            if os.path.getsize(os.path.join(parts_dir, name)) == 0:
+                empty_ids.add(uid)
+    expected_ids = {u["id"] for u in expected}
+    missing = sorted(expected_ids - present_ids)
+    if missing:
+        logger.warning("INCOMPLETE merge: %d of %d units have no part file. "
+                       "First missing: %s", len(missing), len(expected_ids),
+                       ", ".join(missing[:10]))
+    if empty_ids:
+        logger.info("%d unit(s) produced zero rows (empty markers): %s",
+                    len(empty_ids), ", ".join(sorted(empty_ids)[:10]))
+    logger.info("Completeness: %d/%d expected units present.",
+                len(present_ids & expected_ids), len(expected_ids))
+
+    # Reapply the CURRENT flag thresholds to the merged table. The parts were
+    # flagged at score time; if cfg.flags changed since (or a prior --reflag
+    # tuned them), merging would otherwise revert to the parts' stale flags.
+    # Recomputing here keeps --merge consistent with --reflag.
+    if "p_value" not in merged.columns:
+        merged["p_value"] = np.nan
+    merged["flagged"] = [
+        compute_flag(r.method, {"score": r.score, "p_value": r.p_value}, cfg)
+        for r in merged.itertuples(index=False)
+    ]
 
     writer = Writer(cfg.out_dir)
     writer.save_scores(merged)
@@ -1620,7 +2037,13 @@ def main():
     missing = [name for name, mod in (("ruptures", rpt), ("statsmodels", sm), ("scipy", stats))
                if mod is None]
     if missing:
-        logger.warning("Missing optional deps %s; the methods needing them are skipped.", missing)
+        # These are NOT skipped: a unit for a method needing a missing dep now
+        # RAISES (so it is never recorded as done empty). Warn that such units
+        # will fail until the dependency is installed.
+        logger.warning("Missing deps %s; units for the methods that need them "
+                       "(ols/bocpd->scipy, glm->statsmodels, pelt->ruptures) "
+                       "will FAIL rather than be skipped. Install them to run "
+                       "those methods.", missing)
 
     writer = Writer(cfg.out_dir)
 

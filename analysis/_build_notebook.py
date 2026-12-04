@@ -210,8 +210,11 @@ recomputed in-memory here. This mirrors `compute_flag` in `precompute_methods.py
 
 CELLS.append(code(r'''
 DEFAULT_FLAGS = {
-    "ols": {"tstat": 1.96},
-    "glm": {"tstat": 1.96},
+    # ols/glm flag on the stored one-sided t-based p-value (NOT a 1.96 z-cut:
+    # with 4-10 points the normal cutoff is anti-conservative), with score > 0
+    # enforcing the upward direction. Mirrors compute_flag in precompute.
+    "ols": {"p_value": 0.05},
+    "glm": {"p_value": 0.05},
     "cusum": {"stat": 4.0},
     "bocpd": {"prob": 0.5},
     "pelt_batch": {"p_value": 0.05, "min_shift": 0.0},
@@ -219,14 +222,46 @@ DEFAULT_FLAGS = {
     "novelty": {"min_count": 10.0},
 }
 
+def merge_flags(*layers):
+    """Deep-merge flag layers per method, later layers winning, None = default.
+
+    A plain {**a, **b} REPLACES a whole method's dict, dropping the keys b did
+    not set. This merges key by key so a partial override keeps the rest, and
+    treats an explicit None as "use the default". Layer order below is:
+    DEFAULT_FLAGS -> the precompute config's flags (CFG['flags']) -> MY_FLAGS,
+    so the notebook no longer silently discards the thresholds the precompute
+    run actually used.
+    """
+    # Track whether any layer set an EXPLICIT numeric p_value for the p-value
+    # methods. If none did (or they passed None), the cut falls back to the
+    # config's alpha, exactly like compute_flag in precompute.
+    PVAL_METHODS = ("ols", "glm", "pelt_batch", "pelt_stream")
+    explicit_p = {m: False for m in PVAL_METHODS}
+    out = {m: dict(th) for m, th in DEFAULT_FLAGS.items()}
+    for layer in layers:
+        for method, thresholds in (layer or {}).items():
+            dst = out.setdefault(method, {})
+            for k, v in (thresholds or {}).items():
+                if v is None:              # None => keep the default / alpha
+                    continue
+                dst[k] = v
+                if method in PVAL_METHODS and k == "p_value":
+                    explicit_p[method] = True
+    alpha = CFG.get("alpha", 0.05)
+    for m in PVAL_METHODS:
+        if not explicit_p[m]:
+            out.setdefault(m, {})["p_value"] = alpha
+    return out
+
 def recompute_flags(df: pd.DataFrame, flags: dict = None) -> pd.Series:
     """Return a boolean Series re-flagging every row under `flags`.
 
     Fast and live: works from the stored `score` (and `p_value` for PELT), so
     tuning thresholds here never needs a precompute rerun. Mirrors
-    compute_flag() in precompute_methods.py.
+    compute_flag() in precompute_methods.py. `flags` (usually MY_FLAGS) is
+    merged on top of DEFAULT_FLAGS and the precompute config's flags.
     """
-    flags = {**DEFAULT_FLAGS, **(flags or {})}
+    flags = merge_flags(CFG.get("flags", {}), flags)
     score = df["score"].to_numpy(float)
     pval = df["p_value"].to_numpy(float) if "p_value" in df else np.full(len(df), np.nan)
     method = df["method"].to_numpy()
@@ -236,7 +271,8 @@ def recompute_flags(df: pd.DataFrame, flags: dict = None) -> pd.Series:
         if not sel.any():
             continue
         if m in ("ols", "glm"):
-            out[sel] = score[sel] > f["tstat"]
+            p = pval[sel]
+            out[sel] = (p < f["p_value"]) & (score[sel] > 0) & np.isfinite(p)
         elif m == "cusum":
             out[sel] = score[sel] > f["stat"]
         elif m == "bocpd":
@@ -445,27 +481,63 @@ def hy_index(label):
     m = re.fullmatch(r"(\d{4})H([12])", str(label))
     return int(m.group(1))*2 + int(m.group(2)) if m else np.nan
 
+def period_index(label):
+    """Monotone index in MONTHS for either a half-year (YYYYH1/H2) or a month
+    (YYYY-MM) label, so onsets and UD dates are comparable across granularities.
+
+    Half-year Hn maps to its FIRST month ((n-1)*6 + 1), so a month onset and a
+    half-year UD date live on one axis and lead/lag is in months. Returns NaN
+    for an unrecognized label.
+    """
+    s = str(label)
+    m = re.fullmatch(r"(\d{4})H([12])", s)
+    if m:
+        year, half = int(m.group(1)), int(m.group(2))
+        return year * 12 + (0 if half == 1 else 6)
+    m = re.fullmatch(r"(\d{4})-(\d{2})", s)
+    if m:
+        return int(m.group(1)) * 12 + (int(m.group(2)) - 1)
+    return np.nan
+
 def signal_span_idx(signal, granularity="half_year"):
-    """(first_idx, last_idx) this signal covers, or (-inf, +inf) if unknown.
+    """(first_idx, last_idx) in MONTHS this signal covers, or (-inf,+inf).
 
     Signals start on different dates (hit matrices ~2019; frequency/cosine
     ~2015). A UD word that emerged outside a signal's span cannot be detected
-    by it, so it must be excluded from that signal's evaluation.
+    by it, so it must be excluded from that signal's evaluation. Uses
+    period_index so the half-year and month passes share one month axis.
     """
     cov = COVERAGE.get(granularity, {}).get(signal)
     if not cov:
         return (-np.inf, np.inf)
-    return (hy_index(cov["first"]), hy_index(cov["last"]))
+    return (period_index(cov["first"]), period_index(cov["last"]))
+
+def _ud_date_month_index(dt):
+    """Month-axis index (year*12 + month-1) from a UD datetime, matching
+    period_index of a month label. NaT -> NaN."""
+    if dt is None or pd.isna(dt):
+        return np.nan
+    return int(dt.year) * 12 + (int(dt.month) - 1)
 
 def eval_frame(signal, method, granularity="half_year"):
     sub = VIEW[(VIEW.signal==signal) & (VIEW.method==method)
                  & (VIEW.granularity==granularity)].copy()
     sub["word_lc"] = sub.word.str.lower()
-    merged = sub.merge(UD[["word", "ud_half_year"]], left_on="word_lc",
+    ud_cols = ["word", "ud_half_year"] + (["ud_date"] if "ud_date" in UD.columns else [])
+    merged = sub.merge(UD[ud_cols], left_on="word_lc",
                        right_on="word", how="left", suffixes=("", "_ud"))
-    merged["onset_idx"] = merged["onset"].map(hy_index)
-    merged["ud_idx"] = merged["ud_half_year"].map(hy_index)
-    merged["lead_lag"] = merged["onset_idx"] - merged["ud_idx"]  # +: flagged after UD
+    # Month axis for both onset and UD so the MONTH pass evaluates too (the old
+    # hy_index returned NaN for "2019-03" labels, leaving Section C half-year
+    # only). lead_lag is then in months (+: flagged after UD).
+    merged["onset_idx"] = merged["onset"].map(period_index)
+    if granularity == "month" and "ud_date" in merged.columns:
+        # Month pass: use the UD definition's ACTUAL month, not the half-year
+        # anchor (Jan/Jul). Otherwise a June 2019 UD date vs a 2019-06 onset
+        # would show a 5-month lag purely from snapping UD to 2019H1 = January.
+        merged["ud_idx"] = merged["ud_date"].map(_ud_date_month_index)
+    else:
+        merged["ud_idx"] = merged["ud_half_year"].map(period_index)
+    merged["lead_lag"] = merged["onset_idx"] - merged["ud_idx"]
     # Window UD positives to this signal's covered span. is_ud (used by all the
     # metrics) means "a UD positive this signal could actually have detected".
     lo, hi = signal_span_idx(signal, granularity)
@@ -478,36 +550,86 @@ def eval_frame(signal, method, granularity="half_year"):
 '''))
 
 CELLS.append(code(r'''
-# C3. Partial-credit curve: precision/recall vs onset window w = 0, 1, 2.
-def partial_credit(signal, method, granularity="half_year", windows=(0, 1, 2)):
+# C3. Partial-credit curve: precision/recall vs onset window w (in MONTHS).
+# Windows default to whole half-years (0, 6, 12 months); the old (0,1,2) meant
+# "exact half-year match" three times over, since lead_lag is in months.
+ONSET_LESS_METHODS = {"ols", "glm"}  # no onset -> judge these by ranking only
+
+def partial_credit(signal, method, granularity="half_year", windows=(0, 6, 12)):
+    if method in ONSET_LESS_METHODS:
+        # OLS/GLM store no onset (a monotone fit crosses its mean at the axis
+        # midpoint, uninformative). lead_lag would be all-NaN here, giving a
+        # spurious zero precision/recall. Skip: judge them by precision_at_k.
+        return pd.DataFrame()
     m = eval_frame(signal, method, granularity)
+    # Restrict the precision denominator to EVALUABLE flags: a UD positive this
+    # signal could detect (in-window) or a known negative control. A flagged UD
+    # word that emerged OUTSIDE the signal's span is neither right nor a true
+    # false positive (the signal literally could not date it), so counting it
+    # as an FP would understate precision. Flags on unlabeled words are left out
+    # of precision (we don't know their truth), matching precision@k semantics.
+    #
+    # NOTE lead_lag and the window w are in MONTHS (period_index). For the
+    # half-year pass a window of w months rounds to floor(w/6) half-years; use
+    # multiples of 6 for whole-half-year tolerance.
     flagged = m[m.flagged]
+    evaluable = flagged[flagged.is_ud | flagged.is_negative]
     pos = m[m.is_ud]
     rows = []
     for w in windows:
-        # a flagged UD word counts correct if |onset - ud| <= w
         fl_ud = flagged[flagged.is_ud]
         correct = (fl_ud["lead_lag"].abs() <= w).sum()
-        precision = correct / max(1, len(flagged))     # of all flagged
-        recall = correct / max(1, len(pos))            # of all UD positives
+        precision = correct / max(1, len(evaluable))   # of evaluable flags
+        recall = correct / max(1, len(pos))            # of in-window UD positives
         rows.append({"signal": signal, "method": method, "w": w,
-                     "flagged": len(flagged), "ud_pos": len(pos),
-                     "correct": int(correct),
+                     "flagged": len(flagged), "evaluable": len(evaluable),
+                     "ud_pos": len(pos), "correct": int(correct),
                      "precision": round(precision, 3), "recall": round(recall, 3)})
     return pd.DataFrame(rows)
 
 if len(VIEW) and len(UD):
     sig = "hit_logrank_bert" if "hit_logrank_bert" in VIEW.signal.values else sorted(VIEW.signal.unique())[0]
-    out = pd.concat([partial_credit(sig, mth)
-                     for mth in sorted(VIEW[VIEW.signal==sig].method.unique())],
-                    ignore_index=True)
-    display(out)
+    parts = [partial_credit(sig, mth)
+             for mth in sorted(VIEW[VIEW.signal==sig].method.unique())]
+    parts = [p for p in parts if len(p)]  # drop onset-less methods (ols/glm)
+    if parts:
+        display(pd.concat(parts, ignore_index=True))
+    print("onset-less methods (ols/glm) are judged by ranking in C4, not here.")
 '''))
 
 CELLS.append(code(r'''
 # C4. Precision@k against UD membership, plus average precision.
-def precision_at_k(signal, method, granularity="half_year", ks=KS_PRECISION):
-    m = eval_frame(signal, method, granularity).sort_values("score", ascending=False)
+def rank_column(method, df):
+    """The column to RANK by for a method.
+
+    PELT's `score` is the raw shift, whose units depend on the signal, and many
+    words tie at the permutation p-value floor; rank by `observed_stat` (the
+    scale-comparable max-upward CUSUM statistic) when present. Every other
+    method ranks by `score` (t-stat, CUSUM stat, BOCPD prob, debut count).
+    """
+    if method in ("pelt_batch", "pelt_stream") and "observed_stat" in df and df["observed_stat"].notna().any():
+        return "observed_stat"
+    return "score"
+
+def precision_at_k(signal, method, granularity="half_year", ks=KS_PRECISION,
+                   labeled_only=False):
+    """Precision@k and AP ranking by the method's statistic.
+
+    Two corrections over a naive version:
+    * DROP out-of-window UD words. A UD word that emerged outside this signal's
+      span cannot be detected by it, so leaving it in the ranking as a
+      non-positive would unfairly penalize the signal (a 2019-start signal
+      judged on a 2016 UD word). We remove `is_ud_any & ~is_ud` entirely.
+    * labeled_only (optional): rank ONLY labeled words (in-window UD positives
+      or known negatives). On sample-run data the unlabeled pool is a mix whose
+      base rate is arbitrary, so P@k over everything just reflects that pool.
+      With a real frequency-matched negative set this gives a meaningful number.
+    """
+    m = eval_frame(signal, method, granularity)
+    m = m[~(m.is_ud_any & ~m.is_ud)]            # drop out-of-window UD words
+    if labeled_only:
+        m = m[m.is_ud | m.is_negative]
+    m = m.sort_values(rank_column(method, m), ascending=False)
     pos = m["is_ud"].to_numpy()
     rows = [{"k": k, "precision@k": pos[:k].mean() if len(pos) else np.nan,
              "hits@k": int(pos[:k].sum())} for k in ks]
@@ -609,19 +731,238 @@ if len(VIEW) and len(UD):
         print("no novelty rows (did precompute run the count signals?)")
 '''))
 
+CELLS.append(md(r"""
+## Section E — Rule-based novelty + all matrices (live parameters)
+
+The `novelty` method in `method_scores` only stores a word's **debut count**
+(and only for words that were count 0 before their first appearance). A richer
+rule — *"at most N before, then at least M for K consecutive periods, with a
+high drug sense"* — needs the whole trajectory, which the precompute output
+does not keep. The notebook already holds the frequency matrix, and the hit
+summary CSVs are cheap to load, so the rule runs **here** with live parameters.
+
+Counting uses the **frequency** matrix; the **hit** matrix is only a drug-sense
+gate. (The hit matrices have a cumulative min-frequency floor, so "earlier it
+was rare" is not visible in them — only in frequency.)
+
+Cautions: a `sustain` of 1 lets one-period spikes (names, memes, news) through —
+use ≥ 2. If the corpus grows a lot, a fixed `post_min` count gets easier to meet
+later — consider a per-million threshold via `TOK`. `rate_min` and `logrank_max`
+are separate gates (start with the hit rate; log rank is on another scale).
+The rule needs at least `pre_min_periods` earlier periods, so UD words that
+emerged right at the start of the frequency data cannot match.
+"""))
+
+CELLS.append(code(r'''
+# E — loaders for the dense hit / cosine matrices (half-year), reusing hy_index.
+HIT_KS = [5, 10, 15, 20, 50]
+
+def load_hit_mats(shard_dir):
+    """Dense [periods x words] n_scored / mean_log_rank / hits@k from the merged summary."""
+    summ = sorted(Path(os.path.normpath(shard_dir)).parent.glob("*_summary.csv"))
+    if not summ:
+        return None
+    df = pd.read_csv(summ[0], keep_default_na=False)
+    df = df[df["n_scored"].astype(float) > 0]
+    periods = sorted(df["half_year"].astype(str).unique(), key=hy_index)
+    wcat = pd.Categorical(df["word"].astype(str))
+    pcat = pd.Categorical(df["half_year"].astype(str), categories=periods)
+    pi, wi = pcat.codes, wcat.codes
+    shape = (len(periods), len(wcat.categories))
+    def dense(col, fill):
+        a = np.full(shape, fill, np.float32)
+        a[pi, wi] = df[col].astype(float).to_numpy()
+        return a
+    H = {"periods": periods, "words": list(wcat.categories),
+         "n": dense("n_scored", 0.0), "logrank": dense("mean_log_rank", np.nan)}
+    for k in HIT_KS:
+        if f"hits_{k}" in df:
+            H[f"hits_{k}"] = dense(f"hits_{k}", 0.0)
+    H["_idx"] = pd.Index(H["words"])
+    return H
+
+HITMATS = {k: m for k, d in HIT_DIRS.items() if (m := load_hit_mats(d)) is not None}
+print("hit models:", {k: (len(v["periods"]), len(v["words"])) for k, v in HITMATS.items()})
+
+def load_cosine_mats():
+    for name in ("cosine_meta.json", "metadata.json"):
+        p = COSINE_DIR / name
+        if p.exists():
+            meta = json.load(open(p))
+            fn = meta.get("matrix_files", {}).get("cosine_mean_embedding", "cosine_similarity.npy")
+            sim = np.load(COSINE_DIR / fn, mmap_mode="r")
+            occ_fn = os.path.basename(meta.get("occurrence_counts_file")
+                                      or meta.get("occurrence_count_file")
+                                      or "cosine_occurrence_counts.npy")
+            occ = np.load(COSINE_DIR / occ_fn, mmap_mode="r") if (COSINE_DIR / occ_fn).exists() else None
+            return {"periods": [str(h) for h in meta["half_years"]], "sim": sim, "occ": occ}
+    return None
+
+COS = load_cosine_mats() if COSINE_DIR and str(COSINE_DIR) and COSINE_DIR.exists() else None
+WORD_INDEX = pd.Index(WORDS) if WORDS is not None else None
+'''))
+
+CELLS.append(code(r'''
+# E1. Matrix inventory: every matrix available to the notebook, with its span.
+inv = []
+if FREQ is not None:
+    inv.append({"matrix": "frequency", "shape": FREQ.shape, "periods": f"{HY[0]}..{HY[-1]}"})
+for k, H in HITMATS.items():
+    for name in ["n", "logrank"] + [f"hits_{x}" for x in HIT_KS if f"hits_{x}" in H]:
+        inv.append({"matrix": f"hit[{k}].{name}", "shape": H[name].shape,
+                    "periods": f"{H['periods'][0]}..{H['periods'][-1]}"})
+if COS:
+    inv.append({"matrix": "cosine.sim", "shape": tuple(COS["sim"].shape),
+                "periods": f"{COS['periods'][0]}..{COS['periods'][-1]}"})
+display(pd.DataFrame(inv) if inv else pd.DataFrame({"matrix": ["(none reachable)"]}))
+'''))
+
+CELLS.append(code(r'''
+# E2. Every matrix for one word, period by period (frequency + hit + cosine).
+def word_matrices(word):
+    w = word.lower()
+    periods = sorted(set((HY or []))
+                     | {p for H in HITMATS.values() for p in H["periods"]}
+                     | set(COS["periods"] if COS else []), key=hy_index)
+    out = pd.DataFrame(index=periods)
+    if FREQ is not None and WORD_INDEX is not None and w in WORD_INDEX:
+        j = WORD_INDEX.get_loc(w)
+        out["freq_count"] = pd.Series(FREQ[:, j], index=HY)
+        out["freq_per_M"] = pd.Series(FREQ[:, j] / TOK * 1e6, index=HY).round(3)
+    for k, H in HITMATS.items():
+        if w not in H["_idx"]:
+            continue
+        j = H["_idx"].get_loc(w)
+        out[f"{k}_n"] = pd.Series(H["n"][:, j], index=H["periods"])
+        out[f"{k}_logrank"] = pd.Series(H["logrank"][:, j], index=H["periods"]).round(2)
+        for x in HIT_KS:
+            if f"hits_{x}" in H:
+                out[f"{k}_rate@{x}"] = pd.Series(
+                    H[f"hits_{x}"][:, j] / np.maximum(H["n"][:, j], 1), index=H["periods"]).round(3)
+    if COS is not None and WORD_INDEX is not None and w in WORD_INDEX:
+        j = WORD_INDEX.get_loc(w)
+        out["cosine"] = pd.Series(np.asarray(COS["sim"][:, j]), index=COS["periods"]).round(3)
+        if COS["occ"] is not None:
+            out["cos_occ"] = pd.Series(np.asarray(COS["occ"][:, j]), index=COS["periods"])
+    return out
+'''))
+
+CELLS.append(code(r'''
+# E3. Rule-based novelty (EDIT RULES and re-run). Counts on frequency; hit = gate.
+MODEL = next(iter(HITMATS), None)
+RULES = dict(
+    pre_stat="max",         # "max" or "sum" of counts over ALL earlier periods
+    pre_max=5,              # earlier only had <= this many
+    pre_min_periods=2,      # require this many earlier periods, so data start != "new"
+    post_min=50,            # then >= this many in every period of the window ...
+    sustain=2,              # ... for this many consecutive periods (1 = a spike counts)
+    rate_k=10,              # drug-sense gate: pooled hit rate @k over the window
+    rate_min=0.3,           # None = no gate
+    logrank_max=None,       # alternative gate: mean log rank <= this (lower = more drug-like)
+)
+
+def novelty_rules(model=MODEL, pre_stat="max", pre_max=5, pre_min_periods=2, post_min=50,
+                  sustain=2, rate_k=10, rate_min=None, logrank_max=None):
+    gate = rate_min is not None or logrank_max is not None
+    periods, words, C = HY, np.asarray(WORDS, dtype=object), FREQ
+    n = hits = lr = None
+    if gate:
+        H = HITMATS[model]
+        common = pd.Index(WORDS).intersection(H["_idx"])
+        ci, hi = WORD_INDEX.get_indexer(common), H["_idx"].get_indexer(common)
+        words, C = np.asarray(common, dtype=object), FREQ[:, ci].astype(np.float32)
+        pmap = np.array([H["periods"].index(p) if p in H["periods"] else -1 for p in periods])
+        ok = pmap >= 0
+        def take(M, fill):
+            o = np.full((len(periods), len(common)), fill, np.float32)
+            o[ok] = M[pmap[ok]][:, hi]
+            return o
+        n, hits, lr = take(H["n"], 0.0), take(H[f"hits_{rate_k}"], 0.0), take(H["logrank"], np.nan)
+    C = C.astype(np.float32)
+    P = len(periods)
+    pre = np.maximum.accumulate(C, axis=0) if pre_stat == "max" else np.cumsum(C, axis=0)
+    onset = np.full(C.shape[1], -1, int)
+    for t in range(pre_min_periods, P - sustain + 1):
+        win = slice(t, t + sustain)
+        ok_w = (pre[t - 1] <= pre_max) & (C[win].min(0) >= post_min)
+        if gate:
+            if rate_min is not None:
+                ok_w &= (hits[win].sum(0) / np.maximum(n[win].sum(0), 1)) >= rate_min
+            if logrank_max is not None:
+                ok_w &= np.nan_to_num(np.nanmean(lr[win], 0), nan=np.inf) <= logrank_max
+        new = ok_w & (onset < 0)
+        onset[new] = t
+    sel = np.flatnonzero(onset >= 0)
+    rows = []
+    for j in sel:
+        t = onset[j]
+        r = {"word": words[j], "onset": periods[t],
+             "pre_obs": float(pre[t - 1, j]), "post_min_obs": float(C[t:t + sustain, j].min())}
+        if gate:
+            r["post_rate"] = float(hits[t:t + sustain, j].sum() / max(n[t:t + sustain, j].sum(), 1))
+            r["post_logrank"] = float(np.nanmean(lr[t:t + sustain, j]))
+        rows.append(r)
+    df = pd.DataFrame(rows)
+    if len(df) and len(UD):
+        df = df.merge(UD[["word", "ud_half_year"]], on="word", how="left")
+        df["is_ud"] = df["ud_half_year"].notna()
+        # period_index (months) to match Section C; onset here is a half-year
+        # label, so lead_lag is in months and comparable across sections.
+        df["lead_lag"] = df["onset"].map(period_index) - df["ud_half_year"].map(period_index)
+    return df
+
+# A gated rule (rate_min OR logrank_max set) needs a hit model; without one,
+# novelty_rules would do HITMATS[None] and raise. Guard on the gate directly.
+RULE_GATED = RULES["rate_min"] is not None or RULES["logrank_max"] is not None
+CAN_RUN_NOVELTY = FREQ is not None and (not RULE_GATED or MODEL is not None)
+
+if CAN_RUN_NOVELTY:
+    NOV = novelty_rules(**RULES)
+    print(f"{len(NOV):,} words match; UD hits: {int(NOV.get('is_ud', pd.Series(dtype=bool)).sum())}")
+    if len(NOV):
+        display(NOV.sort_values("post_min_obs", ascending=False).head(30))
+        for w in NOV.sort_values("post_min_obs", ascending=False).word.head(5):
+            print(f"\n=== {w} ==="); display(word_matrices(w))
+else:
+    print("skipped: frequency matrix unavailable, or a gate is set but no hit model is loaded")
+'''))
+
+CELLS.append(code(r'''
+# E4. Sweep the rule to see the precision/recall trade-off across thresholds.
+def sweep(pre_maxes=(0, 2, 5, 10), post_mins=(20, 50, 100), **fixed):
+    rows = []
+    for a in pre_maxes:
+        for b in post_mins:
+            d = novelty_rules(**{**RULES, **fixed, "pre_max": a, "post_min": b})
+            hit = int(d["is_ud"].sum()) if "is_ud" in d else 0
+            rows.append({"pre_max": a, "post_min": b, "flagged": len(d), "ud_hits": hit,
+                         "precision": round(hit / max(1, len(d)), 3)})
+    return pd.DataFrame(rows)
+
+if CAN_RUN_NOVELTY:
+    display(sweep())
+else:
+    print("skipped (see E3)")
+'''))
+
 CELLS.append(md("## Section D — Cross-method / cross-signal agreement"))
 CELLS.append(code(r'''
-# D1. Does bert-base-uncased beat the reddit model / Zhu on UD? (hit_logrank head-to-head)
+# D1. Which SIGNAL carries the euphemism signal best on UD? Compare the
+# per-model hit_logrank signals against each other AND against zhu / cosine
+# (the other euphemism-oriented signals), by AP at a fixed depth. Frequency is
+# excluded: it is a generic emergence signal, not euphemism-specific.
 if len(VIEW) and len(UD):
+    compare = [x for x in VIEW.signal.unique()
+               if x.startswith("hit_logrank_") or x.startswith("zhu") or x.startswith("cosine")]
     rows = []
-    for s in [x for x in VIEW.signal.unique() if x.startswith("hit_logrank_")]:
+    for s in compare:
         for mth in sorted(VIEW[VIEW.signal==s].method.unique()):
             _, ap = precision_at_k(s, mth, ks=[50])
             rows.append({"signal": s, "method": mth, "AP": round(ap,3) if ap==ap else np.nan})
     if rows:
         display(pd.DataFrame(rows).pivot(index="method", columns="signal", values="AP"))
     else:
-        print("no hit_logrank signals present yet")
+        print("no hit_logrank / zhu / cosine signals present yet")
 '''))
 
 CELLS.append(code(r'''
@@ -658,6 +999,125 @@ def lookup(word):
 
 if len(VIEW):
     display(lookup("fetty"))
+'''))
+
+CELLS.append(md(r"""
+## Section F — Flagged but NOT in Urban Dictionary
+
+UD recall/precision only judges words UD already documents. The words a method
+flags that are **absent from UD** are the interesting residue, and they split
+two ways:
+
+- **known negative** — in the negative-control list (and not in UD). A flag
+  here is a likely **false positive**; many of these means the method is noisy.
+- **unknown** — neither UD nor a negative. These are the **candidate
+  discoveries**: words trending/born like a euphemism that UD has not recorded.
+  Precision on UD cannot see them, so they are easy to miss.
+
+This section lists them with onset and score, ranked by the method's own
+ranking statistic (`observed_stat` for PELT, else `score`), and flags words
+that multiple methods/signals agree on as the strongest candidates. All of it
+respects the live flag thresholds and count filter in `VIEW`.
+"""))
+
+CELLS.append(code(r'''
+# F1. For each (signal, method): how many flags are UD vs known-negative vs unknown.
+def flagged_label_breakdown(granularity="half_year"):
+    rows = []
+    sub = VIEW[VIEW.granularity == granularity]
+    for (s, mth), _ in sub.groupby(["signal", "method"]):
+        m = eval_frame(s, mth, granularity)
+        fl = m[m.flagged]
+        n_ud = int(fl["is_ud_any"].sum())                       # flagged & in UD (any era)
+        n_neg = int(fl["is_negative"].sum())                    # flagged & known negative
+        n_unknown = int((~fl["is_ud_any"] & ~fl["is_negative"]).sum())
+        rows.append({"signal": s, "method": mth, "flagged": len(fl),
+                     "in_ud": n_ud, "known_negative": n_neg, "unknown": n_unknown,
+                     "unknown_frac": round(n_unknown / max(1, len(fl)), 3)})
+    return pd.DataFrame(rows).sort_values(["signal", "unknown"], ascending=[True, False])
+
+if len(VIEW):
+    display(flagged_label_breakdown())
+else:
+    print("no scores loaded")
+'''))
+
+CELLS.append(code(r'''
+# F2. The actual flagged non-UD words for one (signal, method), ranked.
+#     label = "unknown" (candidate discovery) or "known_negative" (likely FP).
+def flagged_not_in_ud(signal, method, granularity="half_year", include_negatives=True,
+                      top=50):
+    m = eval_frame(signal, method, granularity)
+    fl = m[m.flagged & ~m.is_ud_any].copy()
+    if not include_negatives:
+        fl = fl[~fl.is_negative]
+    fl["label"] = np.where(fl.is_negative, "known_negative", "unknown")
+    fl = fl.sort_values(rank_column(method, fl), ascending=False)
+    cols = [c for c in ["word", "label", "score", "observed_stat", "onset",
+                        "max_count", "mean_count", "total_count"] if c in fl.columns]
+    return fl[cols].head(top).reset_index(drop=True)
+
+if len(VIEW):
+    # default: the euphemism-oriented signal if present, else the first one
+    sigF = ("hit_logrank_bert" if "hit_logrank_bert" in VIEW.signal.values
+            else sorted(VIEW.signal.unique())[0])
+    methF = ("pelt_batch" if "pelt_batch" in VIEW[VIEW.signal==sigF].method.values
+             else sorted(VIEW[VIEW.signal==sigF].method.unique())[0])
+    print(f"Flagged but NOT in UD — signal={sigF}, method={methF}")
+    out = flagged_not_in_ud(sigF, methF)
+    n_unknown = int((out["label"] == "unknown").sum()) if len(out) else 0
+    print(f"{len(out)} shown ({n_unknown} unknown candidates, "
+          f"{len(out)-n_unknown} known negatives)")
+    display(out)
+'''))
+
+CELLS.append(code(r'''
+# F3. Consensus candidate discoveries: UNKNOWN words (not UD, not negative)
+#     flagged across the MOST (signal, method) pairs. Agreement across
+#     independent methods/signals is the strongest filter for a real find.
+def consensus_discoveries(granularity="half_year", min_votes=2, top=50):
+    sub = VIEW[VIEW.granularity == granularity]
+    tally = {}          # word -> dict(votes, signals, methods, best onset, max score)
+    for (s, mth), _ in sub.groupby(["signal", "method"]):
+        m = eval_frame(s, mth, granularity)
+        cand = m[m.flagged & ~m.is_ud_any & ~m.is_negative]
+        for r in cand.itertuples(index=False):
+            w = r.word_lc
+            d = tally.setdefault(w, {"word": r.word, "votes": 0, "signals": set(),
+                                     "methods": set(), "onsets": [], "max_score": -np.inf})
+            d["votes"] += 1
+            d["signals"].add(s); d["methods"].add(mth)
+            if isinstance(r.onset, str) and r.onset:
+                d["onsets"].append(r.onset)
+            d["max_score"] = max(d["max_score"], float(r.score))
+    rows = []
+    for w, d in tally.items():
+        if d["votes"] < min_votes:
+            continue
+        onsets = sorted(d["onsets"], key=period_index) if d["onsets"] else []
+        rows.append({"word": d["word"], "votes": d["votes"],
+                     "n_signals": len(d["signals"]), "n_methods": len(d["methods"]),
+                     "signals": ",".join(sorted(d["signals"])),
+                     "methods": ",".join(sorted(d["methods"])),
+                     "earliest_onset": onsets[0] if onsets else "",
+                     "max_score": round(d["max_score"], 3)})
+    out = pd.DataFrame(rows)
+    if len(out):
+        out = out.sort_values(["votes", "n_signals", "n_methods"],
+                              ascending=False).head(top).reset_index(drop=True)
+    return out
+
+if len(VIEW):
+    disc = consensus_discoveries(min_votes=2)
+    print(f"{len(disc)} unknown candidate(s) flagged by >= 2 (signal, method) pairs")
+    display(disc)
+    # inspect the top candidate across every matrix (needs Section E loaders)
+    if len(disc) and "word_matrices" in dir():
+        w = disc.iloc[0]["word"]
+        print(f"\n=== all matrices for top candidate: {w} ===")
+        display(word_matrices(w))
+else:
+    print("no scores loaded")
 '''))
 
 NB = {
