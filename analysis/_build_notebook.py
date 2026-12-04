@@ -66,13 +66,23 @@ pd.set_option("display.max_columns", 50)
 # Defaults follow precompute_config(.example).json. On the cluster these are the
 # absolute /storage paths; locally, point them at a synced copy.
 def _load_cfg():
-    for name in ("precompute_config.json", "precompute_config.example.json"):
-        p = Path(name)
-        if not p.exists():
-            p = Path(__file__).resolve().parent / name if "__file__" in globals() else Path(name)
-        if Path(name).exists():
-            with open(name) as f:
-                return {k: v for k, v in json.load(f).items() if not k.startswith("_")}
+    # Search the notebook's dir (CWD) and, if resolvable, the notebook file's
+    # own folder. Try the user config first, then the checked-in example.
+    search = [Path.cwd()]
+    try:
+        search.append(Path(__file__).resolve().parent)
+    except NameError:
+        pass  # __file__ is undefined inside a notebook kernel
+    for base in search:
+        for name in ("precompute_config.json", "precompute_config.example.json"):
+            p = base / name
+            if p.exists():
+                with open(p) as f:
+                    cfg = {k: v for k, v in json.load(f).items() if not k.startswith("_")}
+                print(f"Loaded config: {p}")
+                return cfg
+    print("WARNING: no precompute_config(.example).json found near the notebook; "
+          "paths will use defaults and files may not be found.")
     return {}
 
 CFG = _load_cfg()
@@ -84,10 +94,20 @@ HIT_DIRS   = {k: Path(v) for k, v in CFG.get("hit_shard_dirs", {}).items()}
 PRIMARY_K  = CFG.get("primary_k", 10)
 
 # UD lists + eval groups. Set these to wherever the analysis folder can see them.
-UD_FILES = [
-    CFG.get("ud_before_2015", "drug_terms_before_2015.json"),
-    CFG.get("ud_2015_and_after", "drug_terms_2015_and_after.json"),
-]
+# UD lists: explicit keys if set, else any *.json in sample_words_files (the
+# config already lists the UD JSONs there), else bare filenames.
+def _default_ud_files():
+    explicit = [CFG.get("ud_before_2015"), CFG.get("ud_2015_and_after")]
+    explicit = [p for p in explicit if p]
+    if explicit:
+        return explicit
+    from_sample = [p for p in CFG.get("sample_words_files", [])
+                   if str(p).lower().endswith(".json")]
+    if from_sample:
+        return from_sample
+    return ["drug_terms_before_2015.json", "drug_terms_2015_and_after.json"]
+
+UD_FILES = _default_ud_files()
 EVAL_WORDS = CFG.get("eval_words", "../change_point_detection/eval_words.json")
 # Negative-control words (sample run). A word is a NEGATIVE only if it is in
 # this file AND not in UD -- UD membership always wins.
@@ -384,8 +404,15 @@ def load_ud(files):
             rows.append({"word": word, "ud_date": earliest,
                          "ud_half_year": date_to_half_year(earliest),
                          "matched_drugs": ",".join(entry.get("matched_drugs", []))})
-    ud = pd.DataFrame(rows).drop_duplicates("word")
+    cols = ["word", "ud_date", "ud_half_year", "matched_drugs"]
+    ud = pd.DataFrame(rows, columns=cols)
+    if len(ud):
+        ud = ud.drop_duplicates("word")
     print(f"UD positives: {len(ud):,}")
+    if not len(ud):
+        print("WARNING: no UD words loaded. Check the UD paths in the config "
+              "(ud_before_2015 / ud_2015_and_after, or the *.json entries in "
+              "sample_words_files). Section C evaluation will be empty.")
     return ud
 
 UD = load_ud(UD_FILES)
@@ -621,7 +648,7 @@ def lookup(word):
     w = word.lower()
     sub = VIEW[VIEW.word.str.lower() == w][
         ["granularity", "signal", "method", "score", "onset", "flagged"]]
-    ud = UD[UD.word == w]
+    ud = UD[UD.word == w] if "word" in UD.columns else UD.iloc[0:0]
     if len(ud):
         print(f"{word}: UD earliest {ud.iloc[0]['ud_date'].date()} ({ud.iloc[0]['ud_half_year']}),"
               f" drugs={ud.iloc[0]['matched_drugs']}")
